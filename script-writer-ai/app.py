@@ -14,7 +14,10 @@ from feedback import (feedback_csv_bytes, followup_messages, generation_messages
                       note_messages, notify_developer, post_discord_async, save_feedback)
 from autofix import auto_fix_many
 from checks import is_shot_list, rank_versions, run_checks, spoken_text
+from exports import history_csv, to_docx, to_markdown, to_text
 from llm import DEFAULT_FALLBACK_MODELS, DEFAULT_MODEL, LLMError, generate
+from profiles import (MAX_TONES, apply_brief, apply_profile, clean_name, dump_profiles,
+                      parse_profiles, profile_from_state)
 from prompt import (
     COPY_TYPES, LANGUAGES, REFINE_ACTIONS, REFINE_RELAX, TONES, Brief, build_prompt, build_refine_prompt,
     get_copy_type, length_hint, parse_versions, refine_instruction, word_count,
@@ -91,8 +94,16 @@ st.caption("Pick what you need, fill the short form, get ready-to-use copy.")
 
 # Fixed on purpose. These used to be settings; the people using the tool never needed them.
 CREATIVITY = 0.8
-VERSIONS = 3          # the AI always writes 3 versions; the app shows the best one
-MAX_TONES = 4         # each tone costs one AI request
+def _versions_setting() -> int:
+    """1 version per request. A developer can set the secret VERSIONS_PER_REQUEST to 2 or 3 to get
+    'best of N' back (the app then shows the best one); users never see this setting."""
+    try:
+        return max(1, min(3, int(get_setting("VERSIONS_PER_REQUEST", "1"))))
+    except ValueError:
+        return 1
+
+
+VERSIONS = _versions_setting()
 MODEL = get_setting("GEMINI_MODEL", DEFAULT_MODEL)   # developer-only, set as a secret
 FALLBACKS = [m.strip() for m in get_setting(
     "GEMINI_FALLBACK_MODELS", ",".join(DEFAULT_FALLBACK_MODELS)).split(",") if m.strip()]
@@ -122,7 +133,8 @@ def log_generation(brief: Brief, entries: list) -> None:
     """Send the full brief and ALL versions the AI wrote (shown and hidden) to Discord."""
     if not WEBHOOK:
         return
-    settings = f"Settings: best of {VERSIONS}, creativity {CREATIVITY}, tone {brief.tone}, model {MODEL}"
+    settings = (f"Settings: {VERSIONS} version(s) per request, creativity {CREATIVITY}, "
+                f"tone {brief.tone}, model {MODEL}")
     post_discord_async(WEBHOOK, generation_messages(
         sid, brief, entries, settings, st.session_state.get("ai_requests", 0)))
 
@@ -136,15 +148,92 @@ def log_followup(brief: Brief, item: dict) -> None:
         sid, brief, entry, st.session_state.get("ai_requests", 0)))
 
 
+def remember(item: dict) -> None:
+    """Keep every version created in this visit, so it can be listed, exported or reused."""
+    history = st.session_state.setdefault("history", [])
+    history.append({"time": datetime.now().isoformat(timespec="seconds"), "brief": item["brief"],
+                    "text": item["text"], "note": item.get("note", "")})
+    del history[:-50]
+
+
+def save_profile() -> None:
+    name = clean_name(st.session_state.get("profile_name", ""))
+    profiles = st.session_state.setdefault("profiles", {})
+    if not name:
+        st.session_state["profile_msg"] = ("warning", "Type a name for the profile first.")
+    elif name not in profiles and len(profiles) >= 50:
+        st.session_state["profile_msg"] = ("warning", "That is the most profiles you can keep (50).")
+    else:
+        profiles[name] = profile_from_state(st.session_state)
+        st.session_state["profile_msg"] = ("success", f"Saved the profile '{name}'.")
+
+
+def use_profile() -> None:
+    name = st.session_state.get("profile_pick", "")
+    profile = st.session_state.get("profiles", {}).get(name)
+    if profile:
+        apply_profile(st.session_state, profile)
+        st.session_state["profile_msg"] = ("success", f"Applied '{name}' to the form.")
+    else:
+        st.session_state["profile_msg"] = ("warning", "Choose a profile first.")
+
+
+def delete_profile() -> None:
+    name = st.session_state.get("profile_pick", "")
+    if st.session_state.get("profiles", {}).pop(name, None) is not None:
+        st.session_state["profile_msg"] = ("success", f"Deleted '{name}'.")
+    st.session_state["profile_pick"] = ""
+
+
+def reuse_brief(position: int) -> None:
+    history = st.session_state.get("history", [])
+    if 0 <= position < len(history):
+        apply_brief(st.session_state, history[position]["brief"])
+
+
 def log_note(text: str) -> None:
     if WEBHOOK:
         post_discord_async(WEBHOOK, note_messages(sid, text))
 
 
+_profile_message = st.session_state.pop("profile_msg", None)
+if _profile_message:
+    st.toast(_profile_message[1], icon="✅" if _profile_message[0] == "success" else "⚠️")
+
+with st.expander("Brand profiles (save the details you reuse)"):
+    profiles = st.session_state.setdefault("profiles", {})
+    st.caption("A profile remembers a brand's audience, language, tones, offer, call to action, words "
+               "to avoid and standing details. Applying one replaces those fields in the form. "
+               "Profiles stay in this browser session only, so download them to keep them.")
+    st.selectbox("Saved profiles", [""] + sorted(profiles), key="profile_pick",
+                 format_func=lambda name: name or "Choose a profile")
+    pc1, pc2 = st.columns(2)
+    pc1.button("Apply to the form", on_click=use_profile, key="apply_profile")
+    pc2.button("Delete profile", on_click=delete_profile, key="delete_profile")
+    st.caption("To save one, fill in the form and use 'Save these brand details as a profile' under "
+               "the Write button.")
+    if profiles:
+        st.download_button("⬇️ Download my profiles", dump_profiles(profiles), "profiles.json",
+                           "application/json", key="dl_profiles")
+    upload = st.file_uploader("Load profiles from a file", type="json", key="profile_upload")
+    if upload is not None and st.session_state.get("profile_upload_seen") != (upload.name, upload.size):
+        loaded, problems = parse_profiles(upload.getvalue())
+        st.session_state["profile_upload_seen"] = (upload.name, upload.size)
+        profiles.update(loaded)
+        text = f"Loaded {len(loaded)} profile(s)." + ("" if not problems else " " + " ".join(problems))
+        st.session_state["profile_msg"] = ("success" if loaded else "warning", text)
+        st.rerun()
+
 # The type picker sits outside the form so the form below can change with it.
 type_by_label = {ct.label: key for key, ct in COPY_TYPES.items()}
 chosen = st.selectbox("What do you want to write?", list(type_by_label), key="copy_type_label")
 ct = get_copy_type(type_by_label[chosen])
+# Defaults go in through session state, so a profile or an old brief can fill the form without
+# Streamlit complaining about a widget with both a default and a value.
+st.session_state.setdefault("tones", [TONES[0]])
+st.session_state.setdefault(f"{ct.key}_length", ct.default_length)
+for _key, _toggle in ct.toggles.items():
+    st.session_state.setdefault(f"{ct.key}_{_key}", _toggle.default)
 
 with st.form("brief"):
     product = st.text_input("What are you selling?*", key="product",
@@ -163,11 +252,11 @@ with st.form("brief"):
     c1, c2 = st.columns(2)
     language = c1.selectbox("Language", list(LANGUAGES), key="language")
     lengths = list(ct.lengths)
-    length = c2.selectbox(ct.length_label, lengths, index=lengths.index(ct.default_length),
-                          key=f"{ct.key}_length", format_func=lambda k: length_hint(ct, k))
+    length = c2.selectbox(ct.length_label, lengths, key=f"{ct.key}_length",
+                          format_func=lambda k: length_hint(ct, k))
     c3, c4 = st.columns(2)
     tones = c3.multiselect(
-        "Tone (pick one or more)", TONES, default=[TONES[0]], max_selections=MAX_TONES, key="tones",
+        "Tone (pick one or more)", TONES, max_selections=MAX_TONES, key="tones",
         help=f"Pick up to {MAX_TONES}. Each tone gets its own version and uses 1 AI request.")
     platform = c4.selectbox("Platform", ct.platforms, key=f"{ct.key}_platform")
     fmt_choice, shots = "", ""
@@ -181,8 +270,7 @@ with st.form("brief"):
     toggle_values = {}
     if ct.toggles:
         for col, (tkey, toggle) in zip(st.columns(len(ct.toggles)), ct.toggles.items()):
-            toggle_values[tkey] = col.checkbox(toggle.label, value=toggle.default,
-                                               key=f"{ct.key}_{tkey}")
+            toggle_values[tkey] = col.checkbox(toggle.label, key=f"{ct.key}_{tkey}")
     keywords = (st.text_input(ct.keywords_label, key=f"{ct.key}_keywords", placeholder=PH["keywords"])
                 if ct.keywords_label else "")
     with st.expander("More options"):
@@ -190,7 +278,11 @@ with st.form("brief"):
         extra = st.text_area("Extra details or specs (used only if there is space)", key="extra",
                          placeholder=PH["extra"])
     submitted = st.form_submit_button(f"Write my {ct.noun}", type="primary",
-                                      use_container_width=True)
+                                      use_container_width=True, key="submit")
+    # Below the main button on purpose: pressing Enter in a field uses the first button.
+    with st.expander("Save these brand details as a profile"):
+        st.text_input("Profile name", key="profile_name", placeholder="e.g. Kurta shop")
+        st.form_submit_button("Save profile", on_click=save_profile, key="save_profile")
 
 if submitted:
     brief = Brief(
@@ -207,28 +299,34 @@ if submitted:
         items, failure = [], ""
         for tone in tones:                       # one request per tone, best of 3 for each
             tone_brief = replace(brief, tone=tone)
-            system, user = build_prompt(tone_brief)
+            angle = st.session_state.get("gen_count", 0)          # rotate styles between generations
+            system, user = build_prompt(tone_brief, angle_offset=angle)
             try:
                 with st.spinner(f"Writing ({tone})..." if len(tones) > 1 else "Writing..."):
                     text = ai(system, user, CREATIVITY)
             except LLMError as e:
                 failure = f"{tone}: {e}" if len(tones) > 1 else str(e)
                 break                            # the next tone would most likely fail the same way
+            st.session_state["gen_count"] = angle + 1
             # Free fixes only (em dashes, unwanted emojis/hashtags). No AI request is used here.
-            drafts = [f.text for f in auto_fix_many(tone_brief, parse_versions(text), fix_fn, 0)]
+            # If the AI wrote more versions than were asked for, only the first ones are kept.
+            drafts = [f.text for f in auto_fix_many(
+                tone_brief, parse_versions(text)[:VERSIONS], fix_fn, 0)]
             if not drafts:
                 failure = "The AI returned nothing. Try again."
                 break
             order = rank_versions(drafts, tone_brief)
             best, hidden = order[0], order[1:]
-            label = f"{tone} · " if len(tones) > 1 else ""
+            parts = ([tone] if len(tones) > 1 else []) + ([f"Best of {len(drafts)}"] if len(drafts) > 1 else [])
             items.append({
-                "text": drafts[best], "note": f"{label}Best of {len(drafts)}", "relax": "",
+                "text": drafts[best], "note": " · ".join(parts), "relax": "",
                 "brief": tone_brief, "alternates": [drafts[i] for i in hidden],
             })
+            remember(items[-1])
             entries = []
             for rank, i in enumerate(order):
-                shown = "Shown to the user (best of %d)" % len(drafts) if rank == 0 else f"Hidden option {rank}"
+                shown = ("Shown to the user" + (f" (best of {len(drafts)})" if len(drafts) > 1 else "")
+                         if rank == 0 else f"Hidden option {rank}")
                 entries.append({"text": drafts[i], "note": shown,
                                 "problems": run_checks(drafts[i], tone_brief)})
             log_generation(tone_brief, entries)
@@ -246,8 +344,9 @@ if result:
     result_type = get_copy_type(brief.copy_type)
     items = result["versions"]
     st.subheader(f"Your {result_type.noun}" + ("s" if len(items) > 1 else ""))
-    st.caption(f"The AI wrote {VERSIONS} versions and this is the one that passed the most automatic "
-               "checks. The checks can't judge taste, so use 'Show another option' to compare.")
+    if VERSIONS > 1:
+        st.caption(f"The AI wrote {VERSIONS} versions and this is the one that passed the most automatic "
+                   "checks. The checks can't judge taste, so use 'Show another option' to compare.")
     for idx, item in enumerate(list(items)):
         vbrief: Brief = item.get("brief", brief)       # each tone has its own brief
         n = idx + 1
@@ -276,6 +375,7 @@ if result:
                         {"text": fix.text, "note": f"Fixed from version {n}{tail}", "relax": relax,
                          "brief": vbrief, "alternates": []})
                     log_followup(vbrief, result["versions"][-1])
+                    remember(result["versions"][-1])
                     st.rerun()
         else:
             st.caption("✅ Passed all automatic checks")
@@ -285,6 +385,7 @@ if result:
             result["versions"].append({"text": others.pop(0), "note": f"Another option from version {n}",
                                        "relax": "", "brief": vbrief, "alternates": []})
             log_note(f"User asked for another option (from version {n}, {vbrief.tone})")
+            remember(result["versions"][-1])
             st.rerun()
 
         with st.expander(f"Refine version {n}"):
@@ -315,6 +416,7 @@ if result:
                                 {"text": new_text, "note": note, "relax": new_relax,
                                  "brief": vbrief, "alternates": []})
                             log_followup(vbrief, result["versions"][-1])
+                            remember(result["versions"][-1])
                             st.rerun()
                         else:
                             st.error("The AI returned nothing. Try again.")
@@ -333,6 +435,9 @@ if result:
                         "platform": vbrief.platform,
                         "product": vbrief.product, "audience": vbrief.audience,
                         "qualities": " | ".join(vbrief.qualities_clean), "offer": vbrief.offer,
+                        "pain_points": " | ".join(vbrief.pain_points_clean), "cta": vbrief.cta,
+                        "shots": vbrief.shots, "extra": vbrief.extra, "avoid": vbrief.avoid,
+                        "keywords": vbrief.keywords,
                         "language": vbrief.language, "length": vbrief.length, "tone": vbrief.tone,
                         "version_note": item["note"], "script": copy, "rating": rating,
                         "whats_weak": weak, "expert_rewrite": rewrite,
@@ -341,11 +446,44 @@ if result:
                     sent = notify_developer(row, get_setting("DISCORD_WEBHOOK_URL"))
                     st.success("Saved and sent. Thank you!" if sent else "Saved. Thank you!")
 
+    st.divider()
+    st.caption("Download these results")
+    d1, d2, d3 = st.columns(3)
+    docx_file = to_docx(items, brief)
+    if docx_file:
+        d1.download_button("⬇️ Word (.docx)", docx_file, "copywriter-ai.docx",
+                           "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                           key="dl_docx")
+    d2.download_button("⬇️ Text (.txt)", to_text(items, brief), "copywriter-ai.txt", "text/plain", key="dl_txt")
+    d3.download_button("⬇️ Markdown (.md)", to_markdown(items, brief), "copywriter-ai.md", "text/markdown",
+                       key="dl_md")
+
+history = st.session_state.get("history", [])
+if history:
+    with st.expander(f"History of this visit ({len(history)})"):
+        st.caption("Everything created in this visit, newest first. It disappears when you close the page, "
+                   "so download it if you need it.")
+        for position in range(len(history) - 1, max(len(history) - 21, -1), -1):
+            entry = history[position]
+            hb: Brief = entry["brief"]
+            st.markdown(f"**{entry['time'][11:]}** · {get_copy_type(hb.copy_type).label} · {hb.product[:40]} · "
+                        f"{hb.tone}" + (f" · {entry['note']}" if entry["note"] else ""))
+            st.text_area("Text", value=entry["text"], height=140, disabled=True,
+                         key=f"hist_text_{position}", label_visibility="collapsed")
+            st.button("Use this brief again", key=f"hist_{position}", on_click=reuse_brief, args=(position,))
+        st.download_button("⬇️ Download history (CSV)", history_csv(history), "history.csv", "text/csv",
+                           key="dl_history")
+
 data = feedback_csv_bytes(FEEDBACK_FILE)
 if data:
     st.divider()
     st.download_button("⬇️ Download all reviews (CSV)", data, "feedback.csv", "text/csv")
     st.caption("Tip: on the free hosted version, saved reviews can disappear when the app "
                "restarts, so download them regularly and send the file to the developer.")
+
+PRIVACY_FILE = BASE_DIR / "PRIVACY.md"
+if PRIVACY_FILE.exists():
+    with st.expander("Privacy"):
+        st.markdown(PRIVACY_FILE.read_text(encoding="utf-8"))
 
 usage_box.caption(f"AI requests this session: {st.session_state.get('ai_requests', 0)}")

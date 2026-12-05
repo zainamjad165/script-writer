@@ -13,6 +13,7 @@ from prompt import Brief, get_copy_type, resolve_format
 
 FEEDBACK_COLUMNS = [
     "time", "copy_type", "format", "platform", "product", "audience", "qualities", "offer",
+    "pain_points", "cta", "shots", "extra", "avoid", "keywords",
     "language", "length", "tone", "version_note", "script", "rating", "whats_weak",
     "expert_rewrite",
 ]

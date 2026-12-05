@@ -29,7 +29,7 @@ def test_a_developers_dotenv_is_ignored_by_the_tests(real_looking_dotenv):
         at.text_input(key="product").set_value("Steel bottle")
         at.text_input(key="audience").set_value("Students")
         at.text_area(key="qualities").set_value("Keeps cold")
-        at.button[0].click().run(timeout=30)
+        at.button(key="submit").click().run(timeout=30)
     assert not at.exception                                   # no Discord post was attempted
     assert not any("sent to the developer" in i.value for i in at.sidebar.info)
 

@@ -16,6 +16,7 @@ def isolated_from_real_services(monkeypatch):
     monkeypatch.setenv("APP_PASSWORD", "")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-flash-lite-latest")
     monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "gemini-flash-latest")
+    monkeypatch.setenv("VERSIONS_PER_REQUEST", "1")                  # the production default
 
     monkeypatch.setattr("llm._UNAVAILABLE", set())   # no model stays "missing" across tests
 

@@ -26,6 +26,11 @@ def fresh():
     return AppTest.from_file(APP).run(timeout=30)
 
 
+def best_of(monkeypatch, n=3):
+    """A developer switch (a secret in production). Users never see it; the default is 1."""
+    monkeypatch.setenv("VERSIONS_PER_REQUEST", str(n))
+
+
 def fill(at):
     at.text_input(key="product").set_value("Steel bottle")
     at.text_input(key="audience").set_value("Students")
@@ -45,7 +50,7 @@ def generate(monkeypatch, outputs, tones=None, copy_type=None, length="15 second
             at.selectbox(key="script_length").select(length)
         if tones is not None:
             at.multiselect(key="tones").set_value(tones)
-        at.button[0].click().run(timeout=30)
+        at.button(key="submit").click().run(timeout=30)
     assert not at.exception
     return at, gen
 
@@ -67,7 +72,7 @@ def test_app_loads_clean():
 
 def test_empty_form_warns():
     at = fresh()
-    at.button[0].click().run(timeout=30)
+    at.button(key="submit").click().run(timeout=30)
     assert has_text(at.warning, "Please fill in")
 
 
@@ -103,20 +108,55 @@ def test_google_ad_over_limit_shows_warning(monkeypatch):
         at.selectbox(key="copy_type_label").select("Ad copy").run(timeout=30)
         at.selectbox(key="ad_platform").select("Google search ad")   # no rerun: form values apply on submit
         fill(at)
-        at.button[0].click().run(timeout=30)
+        at.button(key="submit").click().run(timeout=30)
     assert has_text(at.warning, "40 characters")
 
 
 # ---------------------------------------------------------------------------
 # Fixed settings: 3 versions, creativity 0.8, the model chosen automatically
 # ---------------------------------------------------------------------------
-def test_the_ai_is_always_asked_for_three_versions_at_creativity_0_8(monkeypatch):
+def test_the_ai_is_asked_for_one_version_at_creativity_0_8(monkeypatch):
     _, gen = generate(monkeypatch, [GOOD_SCRIPT])
     system, user = gen.call_args.args[0], gen.call_args.args[1]
-    assert "exactly 3 version(s)" in system and "Version 3:" in system
+    assert "exactly 1 version" in system and "Version 3:" not in system and "===VERSION===" not in system
     assert gen.call_args.kwargs["temperature"] == 0.8
     assert gen.call_args.kwargs["model"] == "gemini-flash-lite-latest"
     assert gen.call_args.kwargs["fallback_models"] == ["gemini-flash-latest"]
+
+
+def test_extra_versions_from_the_ai_are_dropped(monkeypatch):
+    at, gen = generate(monkeypatch, [BAD_SCRIPT + SEP + GOOD_SCRIPT + SEP + BAD2])
+    assert codes(at) == [BAD_SCRIPT]                   # only the first one was asked for, so only it is kept
+    assert not any(b.key == "alt_0" for b in at.button)
+    assert not has_text(at.markdown, "Best of")
+    assert not has_text(at.caption, "wrote 3 versions")
+
+
+def test_the_developer_switch_for_more_versions_is_clamped(monkeypatch):
+    for value, expected in (("3", "exactly 3 version(s)"), ("2", "exactly 2 version(s)"),
+                            ("9", "exactly 3 version(s)"), ("0", "exactly 1 version"),
+                            ("banana", "exactly 1 version")):
+        best_of(monkeypatch, value)
+        _, gen = generate(monkeypatch, [GOOD_SCRIPT])
+        assert expected in gen.call_args.args[0], value
+
+
+def test_consecutive_generations_rotate_through_the_angles(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    with patch("llm.generate", side_effect=[GOOD_SCRIPT, GOOD2, GOOD_SCRIPT, GOOD2]) as gen:
+        at = fresh()
+        fill(at)
+        at.selectbox(key="script_length").select("15 seconds")
+        for _ in range(4):
+            at.button(key="submit").click().run(timeout=30)
+    angles = [c.args[0].split("Use this angle and structure: ")[1][:40] for c in gen.call_args_list]
+    assert len(set(angles[:3])) == 3 and angles[3] == angles[0]      # three different styles, then it wraps
+
+
+def test_two_tones_in_one_click_also_get_different_angles(monkeypatch):
+    _, gen = generate(monkeypatch, [GOOD_SCRIPT, GOOD2], tones=["Friendly", "Funny"])
+    first, second = [c.args[0].split("Use this angle and structure: ")[1][:40] for c in gen.call_args_list]
+    assert first != second
 
 
 def test_a_missing_model_is_replaced_automatically_and_remembered(monkeypatch):
@@ -135,7 +175,7 @@ def test_a_missing_model_is_replaced_automatically_and_remembered(monkeypatch):
         at = fresh()
         fill(at)
         at.selectbox(key="script_length").select("15 seconds")
-        at.button[0].click().run(timeout=30)
+        at.button(key="submit").click().run(timeout=30)
         assert not at.exception and codes(at) == [GOOD_SCRIPT]
     # first click tried the missing model then the backup; the second click went straight to the backup
     assert asked == ["gemini-flash-lite-latest", "gemini-flash-latest", "gemini-flash-latest"]
@@ -145,6 +185,7 @@ def test_a_missing_model_is_replaced_automatically_and_remembered(monkeypatch):
 # Best of three
 # ---------------------------------------------------------------------------
 def test_only_the_best_of_the_three_versions_is_shown(monkeypatch):
+    best_of(monkeypatch)
     at, gen = generate(monkeypatch, [BAD_SCRIPT + SEP + GOOD_SCRIPT + SEP + BAD2])
     assert gen.call_count == 1                         # one request wrote all three
     assert codes(at) == [GOOD_SCRIPT]
@@ -154,6 +195,7 @@ def test_only_the_best_of_the_three_versions_is_shown(monkeypatch):
 
 
 def test_show_another_option_reveals_the_next_best_for_free(monkeypatch):
+    best_of(monkeypatch)
     at, gen = generate(monkeypatch, [BAD_SCRIPT + SEP + GOOD_SCRIPT + SEP + GOOD2])
     assert codes(at) == [GOOD_SCRIPT]                   # GOOD2 ties it, so the AI's order decides
     at.button(key="alt_0").click().run(timeout=30)
@@ -169,7 +211,7 @@ def test_show_another_option_reveals_the_next_best_for_free(monkeypatch):
 def test_a_single_version_has_no_other_options_button(monkeypatch):
     at, _ = generate(monkeypatch, [GOOD_SCRIPT])
     assert not any(b.key == "alt_0" for b in at.button)
-    assert has_text(at.markdown, "Best of 1")
+    assert not has_text(at.markdown, "Best of")
 
 
 def test_checks_are_shown_for_the_version_that_is_displayed(monkeypatch):
@@ -185,7 +227,8 @@ def test_two_tones_give_one_best_version_each_with_one_request_each(monkeypatch)
     at, gen = generate(monkeypatch, [GOOD_SCRIPT, GOOD2], tones=["Friendly", "Funny"])
     assert gen.call_count == 2
     assert codes(at) == [GOOD_SCRIPT, GOOD2]
-    assert has_text(at.markdown, "Friendly · Best of 1") and has_text(at.markdown, "Funny · Best of 1")
+    assert has_text(at.markdown, "·  Friendly") and has_text(at.markdown, "·  Funny")
+    assert not has_text(at.markdown, "Best of")
     users = [c.args[1] for c in gen.call_args_list]
     assert "Tone: Friendly" in users[0] and "Tone: Funny" in users[1] and "genuinely funny" in users[1]
     assert has_text(at.sidebar.caption, "AI requests this session: 2")
@@ -206,7 +249,7 @@ def test_picking_no_tone_asks_for_one(monkeypatch):
         at = fresh()
         fill(at)
         at.multiselect(key="tones").set_value([])
-        at.button[0].click().run(timeout=30)
+        at.button(key="submit").click().run(timeout=30)
     assert has_text(at.warning, "tone") and gen.call_count == 0 and not at.code
 
 
@@ -241,7 +284,7 @@ def test_free_fixes_cost_no_request(monkeypatch):
         at.checkbox(key="caption_hashtags").uncheck()
         at.selectbox(key="caption_length").select("Short")
         fill(at)
-        at.button[0].click().run(timeout=30)
+        at.button(key="submit").click().run(timeout=30)
     assert not at.exception and gen.call_count == 1
     assert codes(at) == ["Cool steel bottle with free delivery, wow"]
 
@@ -362,7 +405,7 @@ def test_shot_by_shot_request_reaches_the_ai_and_shows_spoken_words(monkeypatch)
         at.text_area(key="pain_points").set_value("Warm water mid-workout\nLeaky bags")
         at.text_area(key="script_shots").set_value("gym floor, ice cubes")
         at.text_input(key="cta").set_value("Tap the link in bio")
-        at.button[0].click().run(timeout=30)
+        at.button(key="submit").click().run(timeout=30)
     assert not at.exception
     system, user = gen.call_args_list[0].args[0], gen.call_args_list[0].args[1]
     assert "VISUAL:" in system and "Format: Shot-by-shot (timestamps)" in user
@@ -427,12 +470,13 @@ def generate_with_everything_filled(outputs, tones=None):
         at.selectbox(key="script_length").select("15 seconds")
         if tones is not None:
             at.multiselect(key="tones").set_value(tones)
-        at.button[0].click().run(timeout=30)
+        at.button(key="submit").click().run(timeout=30)
     assert not at.exception
     return at
 
 
 def test_each_generation_sends_the_full_brief_and_all_three_versions_shown_and_hidden(monkeypatch):
+    best_of(monkeypatch)
     sent = with_webhook(monkeypatch)
     generate_with_everything_filled([BAD_SCRIPT + SEP + GOOD_SCRIPT + SEP + BAD2])
     assert len(sent) == 1 and sent[0][0] == "https://hook.example/abc"
@@ -440,7 +484,7 @@ def test_each_generation_sends_the_full_brief_and_all_three_versions_shown_and_h
     for needle in ("Cotton kurta", "Young men in Pakistan", "Keeps cold for 24 hours", "Leak-proof", "Free delivery",
                    "Sticky shirts in summer", "Shrinking after one wash", "Tap the link in bio",
                    "market walk, fabric close-up", "cheap", "Available in navy", "15 seconds",
-                   "Language: English", "Tone: Friendly", "Settings: best of 3, creativity 0.8",
+                   "Language: English", "Tone: Friendly", "Settings: 3 version(s) per request, creativity 0.8",
                    "Shown to the user (best of 3)", "Hidden option 1", "Hidden option 2",
                    GOOD_SCRIPT[:40], BAD_SCRIPT[:40], BAD2[:40]):
         assert needle in text, needle
@@ -455,6 +499,7 @@ def test_every_tone_is_logged_separately(monkeypatch):
 
 
 def test_asking_for_another_option_is_logged(monkeypatch):
+    best_of(monkeypatch)
     sent = with_webhook(monkeypatch)
     at = generate_with_everything_filled([BAD_SCRIPT + SEP + GOOD_SCRIPT + SEP + GOOD2])
     at.button(key="alt_0").click().run(timeout=30)
@@ -494,5 +539,129 @@ def test_failed_generations_are_not_logged(monkeypatch):
         at.text_input(key="product").set_value("Cotton kurta")
         at.text_input(key="audience").set_value("Young men")
         at.text_area(key="qualities").set_value("Soft cotton")
-        at.button[0].click().run(timeout=30)
+        at.button(key="submit").click().run(timeout=30)
     assert sent == [] and has_text(at.error, "Free limit reached")
+
+
+def test_with_one_version_the_log_has_a_single_shown_entry_and_the_settings_line(monkeypatch):
+    sent = with_webhook(monkeypatch)
+    generate_with_everything_filled([GOOD_SCRIPT + SEP + GOOD2 + SEP + BAD_SCRIPT])
+    text = "\n".join(sent[0][1])
+    assert "Shown to the user" in text and "best of" not in text and "Hidden option" not in text
+    assert "Settings: 1 version(s) per request, creativity 0.8" in text
+    assert GOOD2[:30] not in text                       # the extra versions were never kept
+
+
+# ---------------------------------------------------------------------------
+# Brand profiles, history, downloads and privacy
+# ---------------------------------------------------------------------------
+def toasts(at):
+    return [t.value for t in at.toast]
+
+
+def fill_brand(at):
+    at.text_input(key="audience").set_value("Young men in Pakistan")
+    at.selectbox(key="language").select("Roman Urdu")
+    at.multiselect(key="tones").set_value(["Funny", "Emotional"])
+    at.text_input(key="offer").set_value("Free delivery")
+    at.text_input(key="cta").set_value("Order now")
+    at.text_input(key="avoid").set_value("cheap")
+    at.text_area(key="extra").set_value("Available in navy")
+
+
+BRAND = {"audience": "Young men in Pakistan", "language": "Roman Urdu", "tones": ["Funny", "Emotional"],
+         "offer": "Free delivery", "cta": "Order now", "avoid": "cheap", "extra": "Available in navy"}
+
+
+def test_a_profile_is_saved_from_the_form_without_starting_a_generation():
+    with patch("llm.generate", side_effect=[]) as gen:                 # any AI request would fail the test
+        at = fresh()
+        fill_brand(at)
+        at.text_input(key="product").set_value("Steel bottle")
+        at.text_input(key="profile_name").set_value("Kurta shop")
+        at.button(key="save_profile").click().run(timeout=30)
+    assert not at.exception and gen.call_count == 0 and not at.code
+    assert at.session_state["profiles"] == {"Kurta shop": BRAND}      # the product is not part of a profile
+    assert any("Saved the profile 'Kurta shop'" in t for t in toasts(at))
+    assert len(at.get("download_button")) == 1                         # "Download my profiles"
+
+
+def test_a_saved_profile_can_be_applied_to_the_form_later():
+    at = fresh()
+    fill_brand(at)
+    at.text_input(key="product").set_value("Steel bottle")
+    at.text_input(key="profile_name").set_value("Kurta shop")
+    at.button(key="save_profile").click().run(timeout=30)
+    at.session_state["audience"] = "Other"
+    at.session_state["language"] = "English"
+    at.session_state["tones"] = ["Friendly"]
+    at.run(timeout=30)
+    at.selectbox(key="profile_pick").select("Kurta shop")
+    at.button(key="apply_profile").click().run(timeout=30)
+    assert not at.exception and not has_text(at.warning, "Session State")
+    assert at.text_input(key="audience").value == "Young men in Pakistan"
+    assert at.selectbox(key="language").value == "Roman Urdu"
+    assert at.multiselect(key="tones").value == ["Funny", "Emotional"]
+    assert at.text_input(key="offer").value == "Free delivery" and at.text_input(key="cta").value == "Order now"
+    assert at.text_input(key="product").value == "Steel bottle"        # the product is left alone
+    assert any("Applied 'Kurta shop'" in t for t in toasts(at))
+
+
+def test_profile_mistakes_get_a_friendly_toast_and_a_profile_can_be_deleted():
+    at = fresh()
+    at.button(key="save_profile").click().run(timeout=30)
+    assert any("Type a name" in t for t in toasts(at))
+    at.button(key="apply_profile").click().run(timeout=30)
+    assert any("Choose a profile first" in t for t in toasts(at))
+    at.text_input(key="profile_name").set_value("Shop")
+    at.button(key="save_profile").click().run(timeout=30)
+    at.selectbox(key="profile_pick").select("Shop")
+    at.button(key="delete_profile").click().run(timeout=30)
+    assert at.session_state["profiles"] == {} and any("Deleted 'Shop'" in t for t in toasts(at))
+    assert not at.exception
+
+
+def test_history_records_every_version_and_brings_a_brief_back(monkeypatch):
+    at, _ = generate(monkeypatch, [GOOD_SCRIPT])
+    assert [h["text"] for h in at.session_state["history"]] == [GOOD_SCRIPT]
+    assert any(e.label == "History of this visit (1)" for e in at.expander)
+    at.session_state["product"] = "Something else"
+    at.session_state["audience"] = "Someone else"
+    at.run(timeout=30)
+    at.button(key="hist_0").click().run(timeout=30)
+    assert not at.exception and not has_text(at.warning, "Session State")
+    assert at.text_input(key="product").value == "Steel bottle" and at.text_input(key="audience").value == "Students"
+    assert at.text_input(key="offer").value == "Free delivery"
+
+
+def test_refined_versions_also_go_into_the_history(monkeypatch):
+    at, _ = generate(monkeypatch, [GOOD_SCRIPT])
+    with patch("llm.generate", return_value=SHORTER):
+        at.selectbox(key="ra_0").select("Make it shorter")
+        at.button(key="refine_0").click().run(timeout=30)
+    history = at.session_state["history"]
+    assert [h["text"] for h in history] == [GOOD_SCRIPT, SHORTER]
+    assert history[1]["note"] == "Refined from version 1 (Make it shorter)"
+
+
+def test_an_old_caption_brief_switches_the_form_back_to_captions(monkeypatch):
+    at, _ = generate(monkeypatch, ["Cool steel bottle with free delivery"], copy_type="Social media caption")
+    at.session_state["copy_type_label"] = "Video script"
+    at.run(timeout=30)
+    assert at.selectbox(key="copy_type_label").value == "Video script"
+    at.button(key="hist_0").click().run(timeout=30)
+    assert not at.exception and not has_text(at.warning, "Session State")
+    assert at.selectbox(key="copy_type_label").value == "Social media caption"
+    assert at.selectbox(key="caption_length").value == "Medium"
+
+
+def test_results_can_be_downloaded_and_so_can_the_history(monkeypatch):
+    assert len(fresh().get("download_button")) == 0
+    at, _ = generate(monkeypatch, [GOOD_SCRIPT])
+    assert len(at.get("download_button")) == 4                         # Word, text, Markdown, history CSV
+
+
+def test_the_privacy_page_is_in_the_app():
+    at = fresh()
+    privacy = [e for e in at.expander if e.label == "Privacy"]
+    assert privacy and any("Google" in m.value for m in at.markdown)

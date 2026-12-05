@@ -392,8 +392,10 @@ def _brief_lines(brief: Brief, ct: CopyType, platform: str, length_text: str) ->
     return lines
 
 
-def build_prompt(brief: Brief, rules: str | None = None, examples: list | None = None) -> tuple:
-    """Return (system_prompt, user_prompt)."""
+def build_prompt(brief: Brief, rules: str | None = None, examples: list | None = None,
+                 angle_offset: int = 0) -> tuple:
+    """Return (system_prompt, user_prompt). `angle_offset` rotates which angle comes first, so a
+    single version per request does not always use the same style."""
     ct = get_copy_type(brief.copy_type)
     rules = load_rules(ct.key) if rules is None else rules
     examples = pick_examples(brief, load_examples() if examples is None else examples)
@@ -402,8 +404,11 @@ def build_prompt(brief: Brief, rules: str | None = None, examples: list | None =
     fmt = resolve_format(ct, brief)
     angles = ct.angles_for(fmt)
     angle_text = ""
-    if angles:
-        listed = " ".join(f"Version {i + 1}: {angles[i % len(angles)]}" for i in range(brief.versions))
+    if angles and brief.versions == 1:
+        angle_text = f"Use this angle and structure: {angles[angle_offset % len(angles)]} "
+    elif angles:
+        listed = " ".join(f"Version {i + 1}: {angles[(i + angle_offset) % len(angles)]}"
+                          for i in range(brief.versions))
         angle_text = (
             "Give each version its own angle and structure (do not just swap synonyms): "
             f"{listed} ")
@@ -427,13 +432,20 @@ def build_prompt(brief: Brief, rules: str | None = None, examples: list | None =
         "OUTPUT FORMAT:",
         ct.format_for(platform, fmt),
         "",
-        f"Write exactly {brief.versions} version(s). EVERY version must include ALL of the key "
-        "qualities listed in the brief, but say them as what the customer sees, feels or does, "
-        "never as a spec list. Make the versions differ in hook, angle and wording, "
-        "never in which key qualities they cover. " + angle_text +
-        "Use the extra notes only if there is space. "
-        f"Put the line {VERSION_SEPARATOR} between versions. "
-        "Output only the copy itself: no version numbers, notes or explanations.",
+        (
+            "Write exactly 1 version. It must include ALL of the key qualities listed in the brief, "
+            "but say them as what the customer sees, feels or does, never as a spec list. "
+            + angle_text + "Use the extra notes only if there is space. "
+            "Output only the copy itself: no version number, notes or explanations."
+            if brief.versions == 1 else
+            f"Write exactly {brief.versions} version(s). EVERY version must include ALL of the key "
+            "qualities listed in the brief, but say them as what the customer sees, feels or does, "
+            "never as a spec list. Make the versions differ in hook, angle and wording, "
+            "never in which key qualities they cover. " + angle_text +
+            "Use the extra notes only if there is space. "
+            f"Put the line {VERSION_SEPARATOR} between versions. "
+            "Output only the copy itself: no version numbers, notes or explanations."
+        ),
     ]
 
     lines = _brief_lines(brief, ct, platform, length_text)

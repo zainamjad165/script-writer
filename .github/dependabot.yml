@@ -1,0 +1,12 @@
+# Opens a pull request when a GitHub Action (checkout, setup-python...) or a Python package has a
+# newer version, so the workflow does not quietly go out of date.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+  - package-ecosystem: "pip"
+    directory: "/script-writer-ai"
+    schedule:
+      interval: "monthly"

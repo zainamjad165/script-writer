@@ -198,7 +198,7 @@ def test_each_version_gets_its_own_angle_and_formats_have_different_angles():
     shot, _ = build_prompt(make_brief(versions=3, format="Shot-by-shot (timestamps)"), rules="r", examples=[])
     assert "Challenge or demo" in shot and "Challenge or demo" not in system
     one, _ = build_prompt(make_brief(versions=1), rules="r", examples=[])
-    assert "Version 1:" in one and "Version 2:" not in one
+    assert "Use this angle and structure" in one and "Version 1:" not in one
 
 
 def test_every_copy_type_has_angles():
@@ -268,3 +268,24 @@ def test_fix_guidance_protects_facts_and_numbers_written_in_words():
     from prompt import fix_instruction
     text = fix_instruction(["It uses numbers that aren't in your brief (15)."])
     assert "written in words" in text and "vague words" in text and "never pad" in text
+
+
+def test_a_single_version_prompt_is_singular_and_has_no_separator():
+    one, _ = build_prompt(make_brief(versions=1), rules="r", examples=[])
+    assert "exactly 1 version" in one and "ALL of the key qualities" in one
+    assert "===VERSION===" not in one and "differ in hook" not in one
+
+
+def test_the_angle_rotates_with_the_offset_and_wraps_around():
+    from prompt import get_copy_type
+    angles = get_copy_type("script").angles_for("")
+    seen = []
+    for offset in range(len(angles) + 1):
+        system, _ = build_prompt(make_brief(versions=1), rules="r", examples=[], angle_offset=offset)
+        seen.append(system.split("Use this angle and structure: ")[1].split(" Use the extra")[0])
+    assert len(set(seen[:len(angles)])) == len(angles) and seen[-1] == seen[0]
+
+
+def test_several_versions_start_from_the_offset_angle_too():
+    system, _ = build_prompt(make_brief(versions=3), rules="r", examples=[], angle_offset=1)
+    assert system.index("Version 1: Open with a question that describes") < system.index("Version 2:")
