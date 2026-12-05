@@ -1,7 +1,7 @@
 streamlit>=1.40
 requests>=2.31
 pytest>=8.0
-python-docx>=1.1
+python-docx>=1.2.0
 Pillow>=10.0
 imageio-ffmpeg>=0.5.1
 edge-tts>=7.2
