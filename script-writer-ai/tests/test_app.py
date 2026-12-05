@@ -665,3 +665,167 @@ def test_the_privacy_page_is_in_the_app():
     at = fresh()
     privacy = [e for e in at.expander if e.label == "Privacy"]
     assert privacy and any("Google" in m.value for m in at.markdown)
+
+
+# ---------------------------------------------------------------------------
+# Making a video
+# ---------------------------------------------------------------------------
+from video_pipeline import VideoResult
+from video_render import RenderError
+
+
+def video_stub(tmp_path, calls, notes=None, credits=None, error=None):
+    def fake(request, *args, **kwargs):
+        calls.append((request, kwargs))
+        if error:
+            raise error
+        folder = tmp_path / f"video{len(calls)}"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "video.mp4"
+        path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"x" * 300)
+        if kwargs.get("progress"):
+            kwargs["progress"](0.5, "Halfway")
+        return VideoResult(path, 8.0, credits or [], notes or [], [{"time": "0-3s", "source": "Text card", "seconds": 3.0}])
+    return fake
+
+
+def generate_shot_list(monkeypatch, language=None):
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    with patch("llm.generate", return_value=SHOT_LIST):
+        at = fresh()
+        at.selectbox(key="script_format").select("Shot-by-shot (timestamps)")
+        if language:
+            at.selectbox(key="language").select(language)
+        fill(at)
+        at.button(key="submit").click().run(timeout=30)
+    assert not at.exception
+    return at
+
+
+def test_the_video_section_appears_after_a_script_and_lists_the_parts(monkeypatch):
+    assert not any("video" in s.value.lower() for s in fresh().subheader)       # nothing before a script exists
+    at = generate_shot_list(monkeypatch)
+    assert any("Make a video" in s.value for s in at.subheader)
+    assert at.selectbox(key="video_version").value == 0 and at.checkbox(key="video_voice").value is True
+    assert [e.label for e in at.expander if e.label.startswith("What the video will show")] == ["What the video will show (4 parts)"]
+    assert at.selectbox(key="video_src_0_0").options == ["Auto", "My product image", "Stock video", "Text card"]
+    assert has_text(at.markdown, "Text card")                                    # no key, no pictures: cards
+
+
+def test_stock_footage_is_off_until_the_developer_adds_a_key(monkeypatch):
+    at = generate_shot_list(monkeypatch)
+    assert has_text(at.caption, "Stock footage is switched off")
+    assert at.checkbox(key="video_similar").disabled is True
+    monkeypatch.setenv("PEXELS_API_KEY", "a-free-key")
+    at = generate_shot_list(monkeypatch)
+    assert not has_text(at.caption, "Stock footage is switched off")
+    assert at.checkbox(key="video_similar").disabled is False
+    assert has_text(at.markdown, "Stock video")
+
+
+def test_using_a_similar_product_photo_comes_with_a_clear_warning(monkeypatch):
+    monkeypatch.setenv("PEXELS_API_KEY", "a-free-key")
+    at = generate_shot_list(monkeypatch)
+    assert not has_text(at.warning, "shows a different product")
+    at.checkbox(key="video_similar").check().run(timeout=30)
+    assert has_text(at.warning, "shows a different product") and has_text(at.warning, "mislead")
+
+
+def test_a_part_can_be_changed_by_hand(monkeypatch):
+    monkeypatch.setenv("PEXELS_API_KEY", "a-free-key")
+    at = generate_shot_list(monkeypatch)
+    at.selectbox(key="video_src_0_1").select("Text card").run(timeout=30)
+    assert any("Text card" in m.value for m in at.markdown if m.value.startswith("- **3-12s**"))
+
+
+def test_making_the_video_shows_it_offers_a_download_and_cleans_up(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr("video_pipeline.make_video", video_stub(tmp_path, calls, notes=["No voiceover: x"],
+                                                                 credits=["Video by Jane on Pexels"]))
+    at = generate_shot_list(monkeypatch)
+    at.button(key="make_video").click().run(timeout=30)
+    assert not at.exception and len(at.get("video")) == 1
+    assert any(b.proto.label == "⬇️ Download the video (.mp4)" for b in at.get("download_button"))
+    assert has_text(at.warning, "No voiceover: x")
+    assert has_text(at.caption, "Video by Jane on Pexels") and has_text(at.caption, "8 seconds")
+    assert not (tmp_path / "video1").exists()                                    # the temporary folder is deleted
+    request = calls[0][0]
+    assert request.text == SHOT_LIST and request.voice is True and request.images == [] and request.stock_key == ""
+    assert request.captions is False                                             # shot lists already have on-screen text
+    assert at.session_state["videos_made"] == 1
+
+
+def test_captions_are_on_by_default_for_plain_voiceover_scripts(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr("video_pipeline.make_video", video_stub(tmp_path, calls))
+    monkeypatch.setenv("GEMINI_API_KEY", "fake")
+    at, _ = generate(monkeypatch, [GOOD_SCRIPT])
+    at.button(key="make_video").click().run(timeout=30)
+    assert calls[0][0].captions is True and calls[0][0].text == GOOD_SCRIPT
+
+
+def test_choices_made_by_hand_reach_the_video_builder(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr("video_pipeline.make_video", video_stub(tmp_path, calls))
+    monkeypatch.setenv("PEXELS_API_KEY", "a-free-key")
+    at = generate_shot_list(monkeypatch)
+    at.selectbox(key="video_src_0_0").select("Text card").run(timeout=30)
+    at.selectbox(key="video_gender").select("Male").run(timeout=30)
+    at.checkbox(key="video_voice").uncheck().run(timeout=30)
+    at.button(key="make_video").click().run(timeout=30)
+    request = calls[0][0]
+    assert request.overrides == {0: "Text card"} and request.voice_gender == "Male" and request.voice is False
+    assert request.stock_key == "a-free-key"
+
+
+def test_roman_urdu_gets_a_converter_only_when_a_voice_is_wanted(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr("video_pipeline.make_video", video_stub(tmp_path, calls))
+    at = generate_shot_list(monkeypatch, language="Roman Urdu")
+    at.button(key="make_video").click().run(timeout=30)
+    assert callable(calls[0][1]["transliterate"])
+    at.checkbox(key="video_voice").uncheck().run(timeout=30)
+    at.button(key="make_video").click().run(timeout=30)
+    assert calls[1][1]["transliterate"] is None
+    english = generate_shot_list(monkeypatch)
+    english.button(key="make_video").click().run(timeout=30)
+    assert calls[2][1]["transliterate"] is None
+
+
+def test_video_failures_are_explained_without_a_crash(monkeypatch, tmp_path):
+    for error, needle in ((RenderError("Making the video took too long."), "took too long"),
+                          (RuntimeError("something odd"), "Something went wrong")):
+        monkeypatch.setattr("video_pipeline.make_video", video_stub(tmp_path, [], error=error))
+        at = generate_shot_list(monkeypatch)
+        at.button(key="make_video").click().run(timeout=30)
+        assert not at.exception and has_text(at.error, needle) and not at.get("video")
+        assert "videos_made" not in at.session_state                       # a failed video does not count
+
+
+def test_there_is_a_limit_on_videos_per_visit(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr("video_pipeline.make_video", video_stub(tmp_path, calls))
+    at = generate_shot_list(monkeypatch)
+    at.session_state["videos_made"] = 5
+    at.run(timeout=30)
+    at.button(key="make_video").click().run(timeout=30)
+    assert calls == [] and has_text(at.warning, "most videos for one visit")
+
+
+def test_a_new_script_removes_the_old_video(monkeypatch, tmp_path):
+    monkeypatch.setattr("video_pipeline.make_video", video_stub(tmp_path, []))
+    at = generate_shot_list(monkeypatch)
+    at.button(key="make_video").click().run(timeout=30)
+    assert len(at.get("video")) == 1
+    with patch("llm.generate", return_value=SHOT_LIST):
+        at.button(key="submit").click().run(timeout=30)
+    assert not at.get("video") and "video_result" not in at.session_state
+
+
+def test_each_video_is_noted_in_the_developers_log_without_any_pictures(monkeypatch, tmp_path):
+    sent = with_webhook(monkeypatch)
+    monkeypatch.setattr("video_pipeline.make_video", video_stub(tmp_path, [], credits=["Video by Jane on Pexels"]))
+    at = generate_shot_list(monkeypatch)
+    at.button(key="make_video").click().run(timeout=30)
+    notes = [m for _, messages in sent for m in messages if "User made a video" in m]
+    assert len(notes) == 1 and "8s" in notes[0] and "0 picture(s)" in notes[0] and "Video by Jane on Pexels" in notes[0]

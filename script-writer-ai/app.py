@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import shutil
 import uuid
 from dataclasses import replace
 from datetime import datetime
@@ -14,7 +15,10 @@ from feedback import (feedback_csv_bytes, followup_messages, generation_messages
                       note_messages, notify_developer, post_discord_async, save_feedback)
 from autofix import auto_fix_many
 from checks import is_shot_list, rank_versions, run_checks, spoken_text
-from exports import history_csv, to_docx, to_markdown, to_text
+from exports import history_csv, parse_shot_list, to_docx, to_markdown, to_text
+from video_pipeline import MAX_IMAGES, VideoRequest, build_plan, make_video, urdu_converter
+from video_plan import SOURCE_CHOICES
+from video_render import RenderError
 from llm import DEFAULT_FALLBACK_MODELS, DEFAULT_MODEL, LLMError, generate
 from profiles import (MAX_TONES, apply_brief, apply_profile, clean_name, dump_profiles,
                       parse_profiles, profile_from_state)
@@ -104,6 +108,8 @@ def _versions_setting() -> int:
 
 
 VERSIONS = _versions_setting()
+PEXELS_KEY = get_setting("PEXELS_API_KEY")     # free key for stock footage; optional
+VIDEO_LIMIT = 5                                 # videos per visit, to protect the free hosting
 MODEL = get_setting("GEMINI_MODEL", DEFAULT_MODEL)   # developer-only, set as a secret
 FALLBACKS = [m.strip() for m in get_setting(
     "GEMINI_FALLBACK_MODELS", ",".join(DEFAULT_FALLBACK_MODELS)).split(",") if m.strip()]
@@ -331,6 +337,7 @@ if submitted:
                                 "problems": run_checks(drafts[i], tone_brief)})
             log_generation(tone_brief, entries)
         if items:
+            st.session_state.pop("video_result", None)          # a new script means the old video is out of date
             st.session_state["result"] = {"brief": brief, "versions": items}
             if failure:
                 st.warning(f"Couldn't write every tone. {failure}")
@@ -457,6 +464,97 @@ if result:
     d2.download_button("⬇️ Text (.txt)", to_text(items, brief), "copywriter-ai.txt", "text/plain", key="dl_txt")
     d3.download_button("⬇️ Markdown (.md)", to_markdown(items, brief), "copywriter-ai.md", "text/markdown",
                        key="dl_md")
+
+    st.divider()
+    st.subheader("🎬 Make a video from this script")
+    st.caption("Free tools only: your product pictures (optional), free stock footage, a free voice and "
+               "on-screen text, put together as a vertical video for Reels, Shorts and TikTok.")
+    labels = [f"Version {i + 1}" + (f" ({it['note']})" if it.get("note") else "") for i, it in enumerate(items)]
+    picked = st.selectbox("Which version?", list(range(len(items))), format_func=lambda i: labels[i],
+                          key="video_version")
+    chosen = items[picked]
+    video_brief: Brief = chosen.get("brief", brief)
+    uploads = st.file_uploader("Your product pictures (optional, up to %d; JPG, PNG or WebP)" % MAX_IMAGES,
+                               type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True,
+                               key="video_images")
+    pictures = [u.getvalue() for u in (uploads or [])[:MAX_IMAGES]]
+    if uploads and len(uploads) > MAX_IMAGES:
+        st.caption(f"Only the first {MAX_IMAGES} pictures are used.")
+    vc1, vc2 = st.columns(2)
+    want_voice = vc1.checkbox("Add a voiceover (free Microsoft voice)", value=True, key="video_voice")
+    voice_gender = vc2.selectbox("Voice", ["Female", "Male"], key="video_gender")
+    has_on_screen_text = bool(parse_shot_list(chosen["text"]))
+    want_captions = st.checkbox("Show captions of the voiceover", value=not has_on_screen_text,
+                                key=f"video_captions_{picked}")
+    similar = st.checkbox("If I upload no product picture, use a stock photo of a similar product", value=False,
+                          key="video_similar", disabled=not PEXELS_KEY)
+    if similar and PEXELS_KEY:
+        st.warning("A stock photo shows a different product, not yours. Only use this for scenes where nobody "
+                   "could think it is your product, because showing something else as your product can mislead "
+                   "customers and break ad rules.")
+    if not PEXELS_KEY:
+        st.caption("Stock footage is switched off. The video uses your pictures or colour cards. To turn stock "
+                   "footage on, the developer adds a free Pexels key as the secret PEXELS_API_KEY.")
+
+    video_request = VideoRequest(
+        text=chosen["text"], brief=video_brief, images=pictures, voice=want_voice, voice_gender=voice_gender,
+        captions=want_captions, stock_key=PEXELS_KEY, allow_similar_photo=bool(similar and PEXELS_KEY))
+    auto_plan = build_plan(video_request)
+    if not auto_plan:
+        st.info("This version has no text to turn into a video.")
+    else:
+        overrides = {}
+        with st.expander(f"What the video will show ({len(auto_plan)} parts)"):
+            st.caption("Each part is picked automatically. Change any part if you prefer something else.")
+            for row in auto_plan:
+                label = f"{row['time']}: {row['visual'] or row['voiceover']}"[:90]
+                choice = st.selectbox(label, SOURCE_CHOICES, key=f"video_src_{picked}_{row['index']}",
+                                      help=f"Automatic choice: {row['source']}")
+                if choice != "Auto":
+                    overrides[row["index"]] = choice
+            video_request.overrides = overrides
+            for row in build_plan(video_request):
+                shown = row["on_screen"] if row["on_screen"] and row["on_screen"] != row["voiceover"] else ""
+                st.markdown(f"- **{row['time']}** · {row['source']}" + (f" · \u201c{shown[:40]}\u201d" if shown else ""))
+
+        made_so_far = st.session_state.get("videos_made", 0)
+        if st.button("🎬 Make the video", key="make_video", type="primary"):
+            if made_so_far >= VIDEO_LIMIT:
+                st.warning(f"That is the most videos for one visit ({VIDEO_LIMIT}). Reload the page to start again.")
+            else:
+                bar = st.progress(0.0, text="Starting")
+                converter = (urdu_converter(lambda system, user: ai(system, user, 0.2))
+                             if video_brief.language == "Roman Urdu" and want_voice else None)
+                try:
+                    made = make_video(video_request, transliterate=converter,
+                                      progress=lambda fraction, message: bar.progress(min(fraction, 1.0), text=message))
+                    video_bytes = made.path.read_bytes()
+                    shutil.rmtree(made.path.parent, ignore_errors=True)
+                    st.session_state["video_result"] = {"bytes": video_bytes, "seconds": made.seconds,
+                                                        "credits": made.credits, "notes": made.notes}
+                    st.session_state["videos_made"] = made_so_far + 1
+                    log_note(f"User made a video: {len(made.plan)} parts, {made.seconds:.0f}s, {len(pictures)} "
+                             f"picture(s), voice {'on' if want_voice else 'off'}, stock "
+                             f"{'on' if PEXELS_KEY else 'off'}, credits: {', '.join(made.credits) or 'none'}")
+                except RenderError as error:
+                    st.error(str(error))
+                except Exception:
+                    st.error("Something went wrong while making the video. Try again, or with fewer pictures.")
+                finally:
+                    bar.empty()
+
+    ready = st.session_state.get("video_result")
+    if ready:
+        st.video(ready["bytes"], format="video/mp4")
+        st.download_button("⬇️ Download the video (.mp4)", ready["bytes"], "copywriter-ai-video.mp4", "video/mp4",
+                           key="dl_video")
+        st.caption(f"{ready['seconds']:.0f} seconds, vertical 720 x 1280.")
+        for note in ready["notes"]:
+            st.warning(note)
+        if ready["credits"]:
+            st.caption("Credits (please add them to your post when you can): " + "; ".join(ready["credits"]))
+        st.caption("Check the voice and the footage before you post. You are responsible for having the right to "
+                   "use any pictures you upload.")
 
 history = st.session_state.get("history", [])
 if history:

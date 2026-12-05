@@ -6,6 +6,7 @@
 
 **Where it goes.**
 - **Google's Gemini AI.** To write the copy, what you type is sent to Google. The tool uses Google's free tier, and on the free tier Google may use what is sent to improve its products. Check Google's current terms.
+- **If you make a video.** The words of the voiceover are sent to Microsoft's free text-to-speech service to make the voice (Roman Urdu is first converted to Urdu script by Google's AI). Short search words go to Pexels to find free stock footage. Pictures you upload are used on the server only while the video is being made. They are not sent to the developer's channel, and they are deleted afterwards.
 - **Our hosting.** The page runs on Streamlit's free hosting.
 - **A private channel run by the developer.** The developer receives a copy of what you enter and what the AI writes, to find problems and improve the tool. Saved reviews go there too.
 
