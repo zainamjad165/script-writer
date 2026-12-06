@@ -162,10 +162,31 @@ def test_voice_problems_become_plain_messages(tmp_path):
         run(lambda *a: (_ for _ in ()).throw(AssetError("custom message")))
 
 
-def test_the_real_voice_path_fails_politely_when_there_is_no_connection(tmp_path):
-    # The test suite blocks every real connection, so this is exactly what an offline computer sees.
+def test_the_real_voice_code_runs_in_its_own_thread_and_writes_the_file(tmp_path, monkeypatch):
+    seen = {}
+
+    async def fake_service(text, voice, path, rate):          # stands in for Microsoft's service only
+        seen["call"] = (text, voice, rate)
+        Path(path).write_bytes(b"audio" * 100)
+
+    monkeypatch.setattr(va, "_edge_save", fake_service)
+    out = synthesize("Hello", "en-US-AriaNeural", tmp_path / "real.mp3", rate="+10%")
+    assert out.exists() and seen["call"] == ("Hello", "en-US-AriaNeural", "+10%")
+
+
+def test_a_voice_service_that_cannot_be_reached_gives_a_plain_message(tmp_path, monkeypatch):
+    async def offline(text, voice, path, rate):
+        raise OSError("no internet")
+
+    monkeypatch.setattr(va, "_edge_save", offline)
     with pytest.raises(AssetError, match="could not be reached or has changed"):
         synthesize("Hello", "en-US-AriaNeural", tmp_path / "real.mp3")
+
+
+def test_the_real_voice_service_is_never_contacted_by_the_tests(tmp_path):
+    # Even if the voice library itself is used, the test guards stop it before anything leaves the computer.
+    with pytest.raises(AssetError, match="could not be reached or has changed"):
+        synthesize("Hello", "en-US-AriaNeural", tmp_path / "blocked.mp3")
 
 
 def test_the_length_of_a_sound_is_read_from_the_file(tmp_path):

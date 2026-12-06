@@ -44,7 +44,6 @@ PH = {
     "extra": "e.g. Available in white, navy and sand. Machine washable.",
     "refine": "e.g. mention free delivery in the last line",
 }
-FEEDBACK_FILE = BASE_DIR / "feedback" / "feedback.csv"
 
 
 # ---------- config helpers ----------
@@ -70,6 +69,8 @@ def get_setting(name: str, default: str = "") -> str:
 
 # ---------- app ----------
 load_dotenv()
+# Where saved reviews go. The tests point this at a temporary file, so they never read or write real reviews.
+FEEDBACK_FILE = Path(get_setting("FEEDBACK_FILE", str(BASE_DIR / "feedback" / "feedback.csv")))
 st.set_page_config(page_title="Copywriter AI", page_icon="✍️", layout="centered")
 
 

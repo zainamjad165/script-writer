@@ -38,3 +38,30 @@ def test_real_network_requests_are_blocked_in_tests():
     import requests
     with pytest.raises(AssertionError, match="real network request"):
         requests.post("https://example.com", json={})
+
+
+def test_the_real_reviews_file_is_never_used_by_the_tests():
+    app_folder = Path(APP).parent
+    configured = Path(os.environ["FEEDBACK_FILE"])
+    assert configured.name == "feedback.csv" and app_folder not in configured.parents
+
+
+def test_every_kind_of_real_connection_is_blocked_in_tests():
+    import asyncio
+    import socket
+    with pytest.raises(AssertionError, match="real server name"):
+        socket.getaddrinfo("example.com", 80)
+    with pytest.raises(AssertionError, match="real network connection"):
+        socket.socket().connect(("93.184.216.34", 80))
+    with pytest.raises(AssertionError, match="real asynchronous connection"):
+        asyncio.run(asyncio.open_connection("example.com", 80))
+    assert socket.getaddrinfo("localhost", 80)                  # this computer is still reachable
+
+
+def test_a_saved_reviews_file_changes_the_page_only_when_it_is_the_configured_one(monkeypatch, tmp_path):
+    reviews = tmp_path / "mine.csv"
+    reviews.write_text("time,product\n2026-12-05,Bottle\n", encoding="utf-8")
+    monkeypatch.setenv("FEEDBACK_FILE", str(reviews))
+    assert len(AppTest.from_file(APP).run(timeout=30).get("download_button")) == 1
+    monkeypatch.setenv("FEEDBACK_FILE", str(tmp_path / "does-not-exist.csv"))
+    assert len(AppTest.from_file(APP).run(timeout=30).get("download_button")) == 0
